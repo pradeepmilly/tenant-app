@@ -728,6 +728,17 @@ function openAdd(){
   else if(tab==='more') openSettings();
 }
 
+// Tenant who occupied a flat for a given billing month (or the current one if month omitted).
+// Old tenants stay in the table with movedOut:true, so never pick by flatId alone.
+function tenantFor(tenants,flatId,month,tenantId){
+  if(tenantId){const d=tenants.find(t=>t.id===tenantId);if(d)return d}
+  const c=tenants.filter(t=>t.flatId===flatId);
+  if(month){
+    const m=c.filter(t=>(!t.moveIn||t.moveIn<=month+'-31')&&(!t.moveOutDate||t.moveOutDate>=month+'-01'));
+    if(m.length)return m.sort((a,b)=>(b.moveIn||'').localeCompare(a.moveIn||''))[0];
+  }
+  return c.find(t=>!t.movedOut)||null;
+}
 function esc(s){return s?String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'):''}
 function toast(m){const t=document.getElementById('toast');t.textContent=m;t.classList.add('show');setTimeout(()=>t.classList.remove('show'),2500)}
 function openModal(title,html){document.getElementById('mtitle').textContent=title;document.getElementById('mbody').innerHTML=html;document.getElementById('modal').classList.add('open')}
@@ -1000,6 +1011,38 @@ function getBlockValue(){
   return sel?sel.value:inp?inp.value.trim():'';
 }
 
+// When rent changes (agreement renewal / flat rent edit), push the new rent into the
+// still-unpaid billing rows from the current calendar month onward. Paid or part-paid
+// rows and past months keep the rent that was actually charged.
+// Single entry point for creating a billing row. Re-reads the DB right before writing, so
+// a flat never gets two rows for the same month (double-clicks, stale screens, overlapping
+// bulk actions). If a row already exists: merge=false leaves it untouched (blank pending
+// stubs); merge=true applies the new payment data onto it. Returns the row id either way.
+async function addBill(data,merge){
+  if(merge===undefined) merge=(parseFloat(data.rentPaid)||0)>0;
+  const ex=(await ga('billing')).find(b=>b.flatId===data.flatId&&b.month===data.month);
+  if(!ex) return await add('billing',data);
+  if(merge) await put('billing',{...ex,...data,id:ex.id,createdAt:ex.createdAt||data.createdAt});
+  return ex.id;
+}
+
+async function syncRentToOpenBills(flatId,newRent,tenant){
+  const now=new Date();
+  const from=`${now.getFullYear()}-${String(now.getMonth()+1).padStart(2,'0')}`;
+  const bills=await ga('billing');
+  let n=0;
+  for(const b of bills){
+    if(b.flatId!==flatId||!b.month||b.month<from) continue;
+    if((parseFloat(b.rentPaid)||0)>0||b.rentStatus==='Paid'||b.rentStatus==='Partial') continue;
+    if(tenant&&b.tenantId&&b.tenantId!==tenant.id) continue;
+    const rentDue=prorateRent(newRent,tenant?.moveIn,b.month);
+    if(rentDue===(parseFloat(b.rentDue)||0)) continue;
+    await put('billing',{...b,rentDue,totalDue:rentDue+(parseFloat(b.waterAmount)||0)+(parseFloat(b.elecAmount)||0)});
+    n++;
+  }
+  return n;
+}
+
 async function saveFlat(){
   const flatNo=document.getElementById('ff-flatNo').value.trim();
   const rent=document.getElementById('ff-rent').value;
@@ -1020,7 +1063,18 @@ async function saveFlat(){
     notes:document.getElementById('ff-notes').value.trim(),
     updatedAt:new Date().toISOString()
   };
-  if(editId){data.id=editId;await put('flats',data);toast('✅ Flat updated')}
+  if(editId){
+    const prevFlat=await g('flats',editId);
+    data.id=editId;await put('flats',data);
+    let msg='✅ Flat updated';
+    if(prevFlat&&parseFloat(prevFlat.rent)!==data.rent){
+      const ten=(await ga('tenants')).find(t=>t.flatId===editId&&!t.movedOut);
+      if(ten) await put('tenants',{...ten,rent:data.rent,updatedAt:new Date().toISOString()});
+      const n=await syncRentToOpenBills(editId,data.rent,ten);
+      if(n) msg+=` · ${n} unpaid rent entr${n===1?'y':'ies'} updated`;
+    }
+    toast(msg);
+  }
   else{data.createdAt=new Date().toISOString();await add('flats',data);toast('✅ Flat added')}
   closeModal();renderFlats();renderDash();
 }
@@ -1030,7 +1084,7 @@ async function editFlat(id){editId=id;const f=await g('flats',id);openFlatForm(f
 async function viewFlat(id){
   const f=await g('flats',id);
   const tenants=await ga('tenants');
-  const tenant=tenants.find(t=>t.flatId===id);
+  const tenant=tenants.find(t=>t.flatId===id&&!t.movedOut);
   openModal(`🏠 ${f.block} — ${f.flatNo}`,`
     <div style="display:grid;grid-template-columns:1fr 1fr;gap:9px;margin-bottom:14px">
       <div class="scard"><div class="snum">₹${(parseFloat(f.rent)||0).toLocaleString('en-IN')}</div><div class="slbl">Rent/Month</div></div>
@@ -1264,7 +1318,12 @@ async function _doSaveTenant(flatId, name){
     auditLog('edit','tenant',editId,{before:prev,after:data});
     const fl=await g('flats',flatId);
     if(fl&&(fl.status!=='Occupied'||parseFloat(fl.rent)!==data.rent)) await put('flats',{...fl,status:'Occupied',rent:data.rent,updatedAt:new Date().toISOString()});
-    toast('✅ Tenant updated');
+    let msg='✅ Tenant updated';
+    if(prev&&(parseFloat(prev.rent)!==data.rent||fl&&parseFloat(fl.rent)!==data.rent)){
+      const n=await syncRentToOpenBills(flatId,data.rent,{...data});
+      if(n) msg+=` · ${n} unpaid rent entr${n===1?'y':'ies'} updated to ₹${data.rent.toLocaleString('en-IN')}`;
+    }
+    toast(msg);
   } else {
     data.createdAt=new Date().toISOString();const tid=await add('tenants',data);
     auditLog('create','tenant',tid,{after:data});
@@ -1431,7 +1490,7 @@ async function renderBilling(){
 
   document.getElementById('bill-list').innerHTML=filteredFlats.map(fl=>{
     const bill=mBills.find(b=>b.flatId===fl.id);
-    const ten=tenants.find(t=>t.flatId===fl.id);
+    const ten=tenants.find(t=>t.flatId===fl.id&&!t.movedOut);
     // Paid = rent paid AND water paid (or no water bill). Electricity is optional —
     // tenants sometimes pay it directly to the board so we track it but don't gate the status on it.
     const rentPaid=bill?.rentStatus==='Paid';
@@ -1512,7 +1571,7 @@ async function quickPaid(flatId,rent,mk,existId){
     notes:base.notes||'',createdAt:base.createdAt||new Date().toISOString(),
     total:rent+(wPaid?wAmt:0)+(ePaid?eAmt:0)};
   if(existId&&existId!=='null'){data.id=existId;await put('billing',data)}
-  else await add('billing',data);
+  else await addBill(data,true);
   toast('✅ Marked as Paid');renderBilling();renderDash();
 }
 
@@ -1939,7 +1998,7 @@ async function runMarkPaid(){
     await put('billing',existing);
   } else {
     const rent=parseFloat(fl?.rent)||0;
-    await add('billing',{flatId,month,tenantId:ten?.id||null,rentDue:rent,rentPaid:rent,rentStatus:'Paid',
+    await addBill({flatId,month,tenantId:ten?.id||null,rentDue:rent,rentPaid:rent,rentStatus:'Paid',
       waterUnits:0,waterRate:0.10,waterAmount:0,elecUnits:0,elecAmount:0,elecStatus:'Paid',
       total:rent,account:acct,paidDate:new Date().toISOString().split('T')[0],notes:'',createdAt:new Date().toISOString()});
   }
@@ -2046,7 +2105,7 @@ async function runAddMonth(){
     const rentDue=prorateRent(fullRent,ten?.moveIn,month);
     const prorated=rentDue!==fullRent;
     if(prorated) proratedCount++;
-    await add('billing',{flatId:fl.id,month,tenantId:ten?.id||null,rentDue,
+    await addBill({flatId:fl.id,month,tenantId:ten?.id||null,rentDue,
       rentPaid:0,rentStatus:'Pending',waterUnits:0,waterRate:0.10,waterAmount:0,
       waterStatus:'Pending',elecUnits:0,elecAmount:0,elecStatus:'Pending',
       totalDue:rentDue,total:0,
@@ -2079,7 +2138,7 @@ async function doOverdueWA(){
   const noPh=[];
   for(const b of overdue){
     const fl=allFlats.find(f=>f.id===b.flatId);
-    const ten=tenants.find(t=>t.flatId===b.flatId);
+    const ten=tenantFor(tenants,b.flatId,b.month,b.tenantId);
     if(!ten?.phone){noPh.push(`${fl?.block}-${fl?.flatNo||'?'}`);continue}
     const ph=cleanPhone(ten.phone,cc);
     const amtDue=(parseFloat(b.rentDue)||0)-(parseFloat(b.rentPaid)||0);
@@ -2715,7 +2774,7 @@ async function exportExcel(){
   }}));
   XLSX.utils.book_append_sheet(wb,ws2,'Tenant_DB');
 
-  const ws3=XLSX.utils.json_to_sheet(bills.map(b=>{const fl=allFlats.find(f=>f.id===b.flatId);const ten=allTenants.find(t=>t.flatId===b.flatId);return{'Month':b.month,'Block':fl?.block||'','Flat':fl?.flatNo||'','Tenant':ten?.name||'','Rent Due':b.rentDue,'Rent Paid':b.rentPaid,'Rent Status':b.rentStatus,'Water Units':b.waterUnits,'Water Rate':b.waterRate,'Water Amt':b.waterAmount,'Water Status':b.waterStatus||'Pending','Elec Units':b.elecUnits,'Elec Amt':b.elecAmount,'Elec Status':b.elecStatus||'Pending','Total Due':b.totalDue||0,'Total':b.total,'Account':b.account||'','Date':b.paidDate||'','Notes':b.notes||''}}));
+  const ws3=XLSX.utils.json_to_sheet(bills.map(b=>{const fl=allFlats.find(f=>f.id===b.flatId);const ten=tenantFor(allTenants,b.flatId,b.month,b.tenantId);return{'Month':b.month,'Block':fl?.block||'','Flat':fl?.flatNo||'','Tenant':ten?.name||'','Rent Due':b.rentDue,'Rent Paid':b.rentPaid,'Rent Status':b.rentStatus,'Water Units':b.waterUnits,'Water Rate':b.waterRate,'Water Amt':b.waterAmount,'Water Status':b.waterStatus||'Pending','Elec Units':b.elecUnits,'Elec Amt':b.elecAmount,'Elec Status':b.elecStatus||'Pending','Total Due':b.totalDue||0,'Total':b.total,'Account':b.account||'','Date':b.paidDate||'','Notes':b.notes||''}}));
   XLSX.utils.book_append_sheet(wb,ws3,'Billing');
 
   // Expenses sheet — always full, same reasoning as above
@@ -3258,7 +3317,7 @@ async function showWaterEntry(idx, session, allReadings){
   const {flats, month, rate, date, bldg, doneIds} = session;
   const fl = flats[idx];
   const tenants = await ga('tenants');
-  const tenant  = tenants.find(t=>t.flatId===fl.id);
+  const tenant  = tenants.find(t=>t.flatId===fl.id&&!t.movedOut);
 
   // Get previous month's reading for this flat
   const prevMonthKey = getPrevMonthKey(month);
@@ -3433,7 +3492,7 @@ async function showWaterSessionSummary(session, allReadings){
     <div style="margin:10px 0">
       ${readings.map(r=>{
         const fl=flats.find(f=>f.id===r.flatId);
-        const ten=tenants.find(t=>t.flatId===r.flatId);
+        const ten=tenantFor(tenants,r.flatId,r.month);
         return`<div style="display:flex;justify-content:space-between;align-items:center;padding:8px 0;border-bottom:1px solid var(--gray-100)">
           <div>
             <div style="font-size:13px;font-weight:700">${esc(fl?fl.flatNo:'?')}</div>
@@ -3504,7 +3563,7 @@ async function viewWaterMonth(month){
       <tr><th>Flat</th><th>Tenant</th><th>Prev</th><th>Curr</th><th>Units</th><th>Bill</th></tr>
       ${readings.map(r=>{
         const fl=allFlats.find(f=>f.id===r.flatId);
-        const ten=tenants.find(t=>t.flatId===r.flatId);
+        const ten=tenantFor(tenants,r.flatId,r.month);
         return`<tr>
           <td><b>${esc(fl?fl.flatNo:'?')}</b></td>
           <td>${esc(ten?ten.name:'—')}</td>
@@ -3561,7 +3620,7 @@ async function buildWaterWAQueue(){
   const queue=[];const noPh=[];
   for(const r of readings){
     const fl  = allFlats.find(f=>f.id===r.flatId);
-    const ten = tenants.find(t=>t.flatId===r.flatId);
+    const ten = tenantFor(tenants,r.flatId,r.month);
     if(!ten?.phone){noPh.push(fl?fl.flatNo:'?');continue}
     const ph  = cleanPhone(ten.phone,cc);
     const msg = `Dear ${ten.name},\n\n💧 *Water Bill — ${month}*\n────────────────────\nFlat             : *${fl?fl.block+' — '+fl.flatNo:''}*\nPrev. Reading : *${r.previousReading}*\nCurr. Reading : *${r.currentReading}*\nUnits Used    : *${r.units.toFixed(1)}*\nRate              : *₹${r.rate}/unit*\nWater Bill     : *₹${r.amount.toLocaleString('en-IN',{maximumFractionDigits:2})}*\n────────────────────\nPlease pay at the earliest.\n\nThank you,\n${society}`;
@@ -3585,7 +3644,7 @@ async function exportWaterExcel(){
   const wb = XLSX.utils.book_new();
   const rows = readings.map(r=>{
     const fl=allFlats.find(f=>f.id===r.flatId);
-    const ten=tenants.find(t=>t.flatId===r.flatId);
+    const ten=tenantFor(tenants,r.flatId,r.month);
     return{
       'Month':r.month,'Block':fl?.block||'','Flat No.':fl?.flatNo||'',
       'Tenant':ten?.name||'','Phone':ten?.phone||'',
@@ -4686,7 +4745,7 @@ async function openMoveOutWizard(){
   const tenants    = await ga('tenants');
   const occupied   = filterByBuilding(allFlats).filter(f=>f.status==='Occupied');
   const flatOpts   = occupied.map(f=>{
-    const t=tenants.find(t=>t.flatId===f.id);
+    const t=tenants.find(t=>t.flatId===f.id&&!t.movedOut);
     return`<option value="${f.id}">${esc(f.block)} — ${esc(f.flatNo)} ${t?'('+esc(t.name)+')':''}`;
   }).join('');
 
@@ -4705,7 +4764,7 @@ async function openMoveOutWizard(){
 async function loadMoveOutDetails(flatId){
   flatId=parseInt(flatId);if(!flatId)return;
   const fl      = await g('flats',flatId);
-  const ten     = (await ga('tenants')).find(t=>t.flatId===flatId);
+  const ten     = (await ga('tenants')).find(t=>t.flatId===flatId&&!t.movedOut);
   const bills   = await ga('billing');
   const deposit = parseFloat(ten?.deposit)||0;
   const monthlyRent = parseFloat(fl?.rent)||parseFloat(ten?.rent)||0;
@@ -4837,7 +4896,7 @@ async function processMoveOut(flatId,deposit){
   const notes  = document.getElementById('mo-notes')?.value.trim()||'';
   const refund = deposit-ded;
   const fl     = await g('flats',flatId);
-  const ten    = (await ga('tenants')).find(t=>t.flatId===flatId);
+  const ten    = (await ga('tenants')).find(t=>t.flatId===flatId&&!t.movedOut);
   const refundLabel = refund>0?`Refund to tenant: ₹${refund.toLocaleString('en-IN')}`:refund<0?`Tenant to pay: ₹${Math.abs(refund).toLocaleString('en-IN')}`:'No refund';
 
   showConfirm('Confirm Move-Out',
@@ -5679,7 +5738,7 @@ async function showAgingReport(){
     const dueDate=new Date(y,m,rentDueDay);
     const days=Math.floor((today-dueDate)/86400000);
     const fl=allFlats.find(f=>f.id===b.flatId);
-    const ten=tenants.find(t=>t.flatId===b.flatId);
+    const ten=tenantFor(tenants,b.flatId,b.month,b.tenantId);
     const amt=(parseFloat(b.rentDue)||0)-(parseFloat(b.rentPaid)||0);
     if(amt<=0) continue;
     total+=amt;
@@ -5859,7 +5918,7 @@ async function openBulkPaid(){
       <button class="btn btn-sm btn-ghost" onclick="document.querySelectorAll('.bulk-cb').forEach(c=>c.checked=false)">Clear</button>
     </div>
     <div style="max-height:220px;overflow-y:auto;margin-bottom:12px">
-      ${unpaid.map(f=>{const b=mBills.find(x=>x.flatId===f.id);const ten=tenants.find(t=>t.flatId===f.id);return`
+      ${unpaid.map(f=>{const b=mBills.find(x=>x.flatId===f.id);const ten=tenants.find(t=>t.flatId===f.id&&!t.movedOut);return`
         <label style="display:flex;align-items:center;gap:10px;padding:8px;background:var(--gray-50);border-radius:7px;margin-bottom:4px;cursor:pointer">
           <input type="checkbox" class="bulk-cb" value="${f.id}" data-rent="${f.rent}" data-billid="${b?.id||''}" style="width:16px;height:16px;accent-color:var(--green)">
           <div style="flex:1">
@@ -5894,7 +5953,7 @@ async function runBulkPaid(){
       const existing=await g('billing',billId);
       if(existing){await put('billing',{...existing,rentPaid:rent,rentStatus:'Paid',account:acct,paidDate:date,total:rent+(existing.waterStatus==='Paid'?parseFloat(existing.waterAmount)||0:0)+(existing.elecStatus==='Paid'?parseFloat(existing.elecAmount)||0:0)});auditLog('edit','billing',billId,{note:`Bulk mark paid — ₹${rent}`});}
     } else {
-      const newId=await add('billing',{flatId,month:mk,rentDue:rent,rentPaid:rent,rentStatus:'Paid',waterUnits:0,waterRate:0.10,waterAmount:0,waterStatus:'Pending',elecUnits:0,elecAmount:0,elecStatus:'Pending',totalDue:rent,total:rent,account:acct,paidDate:date,notes:'',createdAt:new Date().toISOString()});
+      const newId=await addBill({flatId,month:mk,rentDue:rent,rentPaid:rent,rentStatus:'Paid',waterUnits:0,waterRate:0.10,waterAmount:0,waterStatus:'Pending',elecUnits:0,elecAmount:0,elecStatus:'Pending',totalDue:rent,total:rent,account:acct,paidDate:date,notes:'',createdAt:new Date().toISOString()});
       auditLog('create','billing',newId,{note:`Bulk mark paid — ₹${rent}`});
     }
     count++;
@@ -6194,7 +6253,7 @@ async function autoAddCurrentMonth(){
     const fullRent=parseFloat(fl.rent)||0;
     const rentDue=prorateRent(fullRent,ten?.moveIn,mk);
     const prorated=rentDue!==fullRent;
-    await add('billing',{
+    await addBill({
       flatId:fl.id, month:mk, tenantId:ten?.id||null,
       rentDue, rentPaid:0, rentStatus:'Pending',
       waterUnits:0, waterRate:0.10, waterAmount:0, waterStatus:'Pending',
